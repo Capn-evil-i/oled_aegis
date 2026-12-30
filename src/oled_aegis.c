@@ -56,6 +56,8 @@ DEFINE_GUID(IID_IAudioMeterInformation,   0xC02216F6, 0x8C67, 0x4B5B, 0x9D, 0x00
 #define IDC_PERMONITOR_MEDIA_CHECK  1011
 #define IDC_MUTED_MEDIA_CHECK       1012
 #define IDC_PIXELSHIFT_EDIT         1010
+#define IDC_RULE_APP_COMBO          1013
+#define IDC_RULE_MODE_COMBO         1014
 #define IDC_MONITOR_BASE            2000  // Monitor checkboxes: IDC_MONITOR_BASE + index
 
 // Tray context menu command IDs
@@ -75,10 +77,9 @@ DEFINE_GUID(IID_IAudioMeterInformation,   0xC02216F6, 0x8C67, 0x4B5B, 0x9D, 0x00
 #define AUDIO_ACTIVE_PEAK_THRESHOLD     0.0001f // Ignore paused/silent sessions that remain "active"
 #define AUDIO_GRACE_PERIOD_MS           30000   // Keep media state during brief audio silence (quiet passages)
 #define MEDIA_WAKE_DELAY_MS             4500    // Media must last this long to wake a dark monitor (ignores notification sounds)
-#define DISCORD_STREAM_GRACE_MS         10000   // Keep stream state across short gaps in video decoding
-#define DISCORD_MODE_IGNORE             0       // Discord never blocks the screen saver
-#define DISCORD_MODE_STREAM             1       // Only while Discord is decoding video (stream/camera)
-#define DISCORD_MODE_AUDIO              2       // Also whenever Discord is making sound (any call)
+#define VIDEO_GRACE_MS                  10000   // Keep an app's video state across short gaps in decoding
+#define MAX_APP_RULES                   64
+#define MAX_APP_NAME                    128
 #define CURSOR_COUNTER_MAX_ATTEMPTS     16      // Safety bound when normalizing ShowCursor's counter
 #define TOPMOST_REFRESH_INTERVAL_MS     5000    // Reassert topmost occasionally, not every timer tick
 #define MAX_ACTIVE_AUDIO_PIDS           64      // Upper bound on concurrently active audio sessions we track
@@ -143,6 +144,27 @@ typedef struct {
     HWND hScreenSaverWnd;
 } MonitorState;
 
+// When an app may keep its monitor on. The order matches g_ruleKeys/g_ruleLabels.
+typedef enum {
+    RULE_AUTO,      // Decide by sound, window title and app type
+    RULE_NEVER,     // Never
+    RULE_VIDEO,     // Only while it plays video (GPU video decoding)
+    RULE_SOUND,     // Whenever it makes sound
+    RULE_COUNT
+} RuleMode;
+
+typedef struct {
+    char app[MAX_APP_NAME];     // exe name, e.g. "vlc.exe"
+    RuleMode mode;
+    int videoSeen;              // runtime: has been seen decoding video
+    DWORD lastVideoTick;        // runtime: when it was last seen decoding video
+} AppRule;
+
+typedef struct {
+    AppRule rules[MAX_APP_RULES];
+    int count;
+} AppRuleSet;
+
 typedef struct {
     int idleTimeout;
     int checkInterval;
@@ -154,7 +176,7 @@ typedef struct {
     int perMonitorInputDetection;
     int perMonitorMediaDetection;
     int blockOnMutedMedia;
-    int discordMode;
+    AppRuleSet appRules;
     int pixelShiftCompensation;
 } Config;
 
@@ -186,7 +208,62 @@ static int g_currentMonitorIndex = 0;
 static MonitorInfo g_monitors[MAX_MONITOR_COUNT];
 static MonitorState g_monitorStates[MAX_MONITOR_COUNT];
 static UINT g_uTaskbarRestart = 0;  // Registered "TaskbarCreated" message ID (0 if not registered)
+static AppRuleSet g_editRules;      // Rules being edited in the settings dialog, saved on Apply
+static const char* const g_ruleKeys[RULE_COUNT] = { "auto", "never", "video", "sound" };
+static const char* const g_ruleLabels[RULE_COUNT] = {
+    "Automatic", "Never", "Only for video", "For any sound"
+};
 static int g_mediaCacheInvalidated = 0;  // Set by WM_POWERBROADCAST to force media cache refresh
+
+AppRule* FindAppRule(AppRuleSet* set, const char* app) {
+    for (int i = 0; i < set->count; i++) {
+        if (_stricmp(set->rules[i].app, app) == 0) return &set->rules[i];
+    }
+    return NULL;
+}
+
+void SetAppRule(AppRuleSet* set, const char* app, RuleMode mode) {
+    if (!app[0] || strlen(app) >= MAX_APP_NAME || strpbrk(app, "=;\r\n")) return;
+
+    AppRule* rule = FindAppRule(set, app);
+    if (!rule) {
+        if (set->count >= MAX_APP_RULES) return;
+        rule = &set->rules[set->count++];
+        memset(rule, 0, sizeof(*rule));
+        strcpy_s(rule->app, sizeof(rule->app), app);
+    }
+    rule->mode = mode;
+}
+
+RuleMode GetAppRuleMode(AppRuleSet* set, const char* app) {
+    AppRule* rule = FindAppRule(set, app);
+    return rule ? rule->mode : RULE_AUTO;
+}
+
+int HasAppRuleWithMode(const AppRuleSet* set, RuleMode mode) {
+    for (int i = 0; i < set->count; i++) {
+        if (set->rules[i].mode == mode) return 1;
+    }
+    return 0;
+}
+
+// Starting rules, used only while the config file has none. Chat apps sound the
+// same in a call and in a stream, so they go by video; music has nothing to watch.
+void SetDefaultAppRules(AppRuleSet* set) {
+    static const struct { const char* app; RuleMode mode; } defaults[] = {
+        { "Discord.exe", RULE_VIDEO },
+        { "vesktop.exe", RULE_VIDEO },
+        { "Spotify.exe", RULE_NEVER },
+        { "iTunes.exe", RULE_NEVER },
+        { "AppleMusic.exe", RULE_NEVER },
+        { "TIDAL.exe", RULE_NEVER },
+        { "foobar2000.exe", RULE_NEVER },
+        { "MusicBee.exe", RULE_NEVER }
+    };
+    for (int i = 0; i < (int)(sizeof(defaults) / sizeof(defaults[0])); i++) {
+        SetAppRule(set, defaults[i].app, defaults[i].mode);
+    }
+}
 
 int ClampInt(int value, int minValue, int maxValue) {
     if (value < minValue) return minValue;
@@ -209,7 +286,6 @@ void ClampConfigValues() {
     g_app.config.perMonitorInputDetection = g_app.config.perMonitorInputDetection ? 1 : 0;
     g_app.config.perMonitorMediaDetection = g_app.config.perMonitorMediaDetection ? 1 : 0;
     g_app.config.blockOnMutedMedia = g_app.config.blockOnMutedMedia ? 1 : 0;
-    g_app.config.discordMode = ClampInt(g_app.config.discordMode, DISCORD_MODE_IGNORE, DISCORD_MODE_AUDIO);
 }
 
 int IsAppUiActive() {
@@ -642,6 +718,8 @@ void LoadConfig() {
     int hadMonitorConfig = 0;  // Track if we found any monitor config entries
     int anyMonitorMatched = 0; // Track if any monitor config matched current monitors
 
+    g_app.config.appRules.count = 0;
+
     FILE* f = fopen(configPath, "r");
     if (f) {
         char line[512];  // Increased buffer size for longer device paths
@@ -676,8 +754,12 @@ void LoadConfig() {
                     g_app.config.perMonitorMediaDetection = atoi(value);
                 } else if (strcmp(key, "blockOnMutedMedia") == 0) {
                     g_app.config.blockOnMutedMedia = atoi(value);
-                } else if (strcmp(key, "discordMode") == 0) {
-                    g_app.config.discordMode = atoi(value);
+                } else if (strncmp(key, "appRule_", 8) == 0) {
+                    for (int m = 0; m < RULE_COUNT; m++) {
+                        if (_stricmp(value, g_ruleKeys[m]) == 0) {
+                            SetAppRule(&g_app.config.appRules, key + 8, (RuleMode)m);
+                        }
+                    }
                 } else if (strcmp(key, "pixelShiftCompensation") == 0) {
                     g_app.config.pixelShiftCompensation = atoi(value);
                 } else if (strncmp(key, "monitorEnabled_", 15) == 0) {
@@ -717,6 +799,10 @@ void LoadConfig() {
         fclose(f);
     }
 
+    if (g_app.config.appRules.count == 0) {
+        SetDefaultAppRules(&g_app.config.appRules);
+    }
+
     // Fallback: if we had monitor config but none matched, enable the primary monitor
     // This handles the case where display configuration changed (monitors unplugged/replugged)
     if (hadMonitorConfig && !anyMonitorMatched) {
@@ -747,7 +833,10 @@ void SaveConfig() {
         fprintf(f, "perMonitorInputDetection=%d\n", g_app.config.perMonitorInputDetection);
         fprintf(f, "perMonitorMediaDetection=%d\n", g_app.config.perMonitorMediaDetection);
         fprintf(f, "blockOnMutedMedia=%d\n", g_app.config.blockOnMutedMedia);
-        fprintf(f, "discordMode=%d\n", g_app.config.discordMode);
+        for (int i = 0; i < g_app.config.appRules.count; i++) {
+            const AppRule* rule = &g_app.config.appRules.rules[i];
+            fprintf(f, "appRule_%s=%s\n", rule->app, g_ruleKeys[rule->mode]);
+        }
         fprintf(f, "pixelShiftCompensation=%d\n", g_app.config.pixelShiftCompensation);
         // Save monitor settings using persistent device path as key, with comment showing friendly name
         for (int i = 0; i < g_monitorCount; i++) {
@@ -987,22 +1076,6 @@ int IsKnownMediaProcess(const char* processName) {
     );
 }
 
-int IsDiscordProcess(const char* processName) {
-    static const char* const names[] = {
-        "Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe", "vesktop.exe"
-    };
-    return ProcessNameMatchesAny(processName, names, (int)(sizeof(names) / sizeof(names[0])));
-}
-
-// Music players: sound from these never means there is something to watch.
-int IsAudioOnlyProcess(const char* processName) {
-    static const char* const names[] = {
-        "Spotify.exe", "iTunes.exe", "AppleMusic.exe", "TIDAL.exe", "Deezer.exe",
-        "foobar2000.exe", "MusicBee.exe", "AIMP.exe", "winamp.exe"
-    };
-    return ProcessNameMatchesAny(processName, names, (int)(sizeof(names) / sizeof(names[0])));
-}
-
 // Desktop and taskbar windows. The desktop spans every monitor, so its center
 // can land on a monitor nobody is using.
 int IsShellSurfaceWindow(HWND hWnd) {
@@ -1116,7 +1189,6 @@ typedef struct {
     char audioActiveProcessNames[MAX_ACTIVE_AUDIO_PIDS][MAX_PATH];
     int audioActiveProcessNameCount;
     int displayRequired;   // something is asking Windows to keep the display on
-    int discordStreaming;  // Discord is decoding video
     // Diagnostic info: all browser windows with active audio, collected during
     // enumeration and logged once in UpdateMediaMonitorStates when the mask changes.
     // This avoids per-tick log spam and shows both matching and non-matching windows.
@@ -1290,25 +1362,28 @@ void MarkMediaWindowMonitors(MediaEnumContext* ctx, const RECT* windowRect) {
     }
 }
 
-// Returns 1 while Discord is decoding video on the GPU, i.e. a stream or camera
-// is being watched. A plain voice call decodes no video. Reads the same "GPU
-// Engine" counters as Task Manager; the query stays open because utilization is
-// computed between two consecutive samples.
-int IsDiscordStreaming() {
+int IsRuleVideoActive(const AppRule* rule) {
+    return rule->mode == RULE_VIDEO && rule->videoSeen &&
+           (DWORD)(GetTickCount() - rule->lastVideoTick) < VIDEO_GRACE_MS;
+}
+
+// Finds out which "only for video" apps are decoding video on the GPU, and
+// returns 1 if any is. Reads the same "GPU Engine" counters as Task Manager; the
+// query stays open because utilization is computed between two samples.
+int UpdateAppVideoStates() {
     static PDH_HQUERY query = NULL;
     static PDH_HCOUNTER counter = NULL;
     static int failed = 0;
-    static int everSeen = 0;
-    static DWORD lastSeenTick = 0;
+    AppRuleSet* rules = &g_app.config.appRules;
 
-    if (failed) return 0;
+    if (failed || !HasAppRuleWithMode(rules, RULE_VIDEO)) return 0;
     if (!query) {
         PDH_STATUS st = PdhOpenQueryW(NULL, 0, &query);
         if (st == ERROR_SUCCESS) {
             st = PdhAddEnglishCounterW(query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &counter);
         }
         if (st != ERROR_SUCCESS) {
-            LogMessage("Discord: GPU counters unavailable (0x%08X), stream detection off", (unsigned)st);
+            LogMessage("Video detection: GPU counters unavailable (0x%08X)", (unsigned)st);
             if (query) PdhCloseQuery(query);
             query = NULL;
             failed = 1;
@@ -1316,7 +1391,6 @@ int IsDiscordStreaming() {
         }
     }
 
-    DWORD nowTick = GetTickCount();
     if (PdhCollectQueryData(query) == ERROR_SUCCESS) {
         DWORD size = 0, count = 0;
         PDH_FMT_COUNTERVALUE_ITEM_W* items = NULL;
@@ -1334,17 +1408,28 @@ int IsDiscordStreaming() {
                 if (!engine || (_wcsnicmp(engine + 8, L"VideoDecode", 11) != 0 &&
                                 _wcsnicmp(engine + 8, L"Video Codec", 11) != 0)) continue;
                 if (swscanf_s(items[i].szName, L"pid_%lu_", &pid) != 1) continue;
-                if (GetProcessNameFromPid(pid, name, sizeof(name)) && IsDiscordProcess(name)) {
-                    lastSeenTick = nowTick;
-                    everSeen = 1;
-                    break;
+                if (!GetProcessNameFromPid(pid, name, sizeof(name))) continue;
+                AppRule* rule = FindAppRule(rules, name);
+                if (rule) {
+                    rule->videoSeen = 1;
+                    rule->lastVideoTick = GetTickCount();
                 }
             }
         }
         free(items);
     }
 
-    return everSeen && (DWORD)(nowTick - lastSeenTick) < DISCORD_STREAM_GRACE_MS;
+    for (int i = 0; i < rules->count; i++) {
+        if (IsRuleVideoActive(&rules->rules[i])) return 1;
+    }
+    return 0;
+}
+
+// Overlays cover a whole monitor without showing anything worth keeping it on for.
+int IsOverlayWindow(LONG_PTR exStyle, const char* title) {
+    size_t len = strlen(title);
+    return (exStyle & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) != 0 ||
+           (len >= 7 && _stricmp(title + len - 7, "Overlay") == 0);
 }
 
 // Store apps are hosted by ApplicationFrameHost.exe; look inside for the app.
@@ -1362,9 +1447,9 @@ BOOL CALLBACK EnumMediaWindowCallback(HWND hWnd, LPARAM lParam) {
     }
 
     LONG_PTR exStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE);
-    // WS_EX_TRANSPARENT: click-through overlays (Discord, NVIDIA) cover a whole
-    // monitor without showing anything.
-    if ((exStyle & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) != 0 || IsShellSurfaceWindow(hWnd)) {
+    char title[512] = {0};
+    GetWindowTextA(hWnd, title, sizeof(title));
+    if ((exStyle & WS_EX_TOOLWINDOW) != 0 || IsOverlayWindow(exStyle, title) || IsShellSurfaceWindow(hWnd)) {
         return TRUE;
     }
 
@@ -1384,23 +1469,20 @@ BOOL CALLBACK EnumMediaWindowCallback(HWND hWnd, LPARAM lParam) {
 
     ResolveStoreAppProcessName(hWnd, processName, sizeof(processName));
 
-    char title[512] = {0};
-    GetWindowTextA(hWnd, title, sizeof(title));
-
     // We match audio by exe name (not PID) because Chromium browsers run
     // multi-process: the audio session belongs to a child process, while the
     // window belongs to the main process. Both share the same exe name.
     int audible = IsAudioActiveProcessName(ctx, processName);
 
-    if (IsDiscordProcess(processName)) {
-        int block = strcmp(title, "Discord Overlay") != 0 &&
-            ((g_app.config.discordMode >= DISCORD_MODE_STREAM && ctx->discordStreaming) ||
-             (g_app.config.discordMode == DISCORD_MODE_AUDIO && ctx->displayRequired && audible));
-        if (block) MarkMediaWindowMonitors(ctx, &rect);
+    const AppRule* rule = FindAppRule(&g_app.config.appRules, processName);
+    if (rule && rule->mode != RULE_AUTO) {
+        if ((rule->mode == RULE_SOUND && audible) || IsRuleVideoActive(rule)) {
+            MarkMediaWindowMonitors(ctx, &rect);
+        }
         return TRUE;
     }
 
-    if (!ctx->displayRequired || IsAudioOnlyProcess(processName)) {
+    if (!ctx->displayRequired) {
         return TRUE;
     }
 
@@ -1500,9 +1582,10 @@ int UpdateMediaMonitorStates(int mediaOnMonitor[MAX_MONITOR_COUNT]) {
     lastScanTick = nowTick;
 
     int globalMediaPlaying = IsMediaPlaying();
-    int discordStreaming = g_app.config.discordMode != DISCORD_MODE_IGNORE && IsDiscordStreaming();
+    int appVideo = UpdateAppVideoStates();
+    int soundRules = HasAppRuleWithMode(&g_app.config.appRules, RULE_SOUND);
 
-    if (!globalMediaPlaying && !discordStreaming) {
+    if (!globalMediaPlaying && !appVideo && !soundRules) {
         for (int i = 0; i < MAX_MONITOR_COUNT; i++) {
             cachedMediaOnMonitor[i] = 0;
         }
@@ -1518,13 +1601,12 @@ int UpdateMediaMonitorStates(int mediaOnMonitor[MAX_MONITOR_COUNT]) {
 
     MediaEnumContext ctx = {0};
     ctx.displayRequired = globalMediaPlaying;
-    ctx.discordStreaming = discordStreaming;
     ctx.audioActiveProcessNameCount = CollectActiveAudioProcessNames(
         ctx.audioActiveProcessNames, MAX_ACTIVE_AUDIO_PIDS);
 
     if (ctx.audioActiveProcessNameCount > 0) {
         lastAudioDetectedTick = nowTick;
-    } else if (globalMediaPlaying && !discordStreaming && hasCachedState && cachedAnyMedia &&
+    } else if ((globalMediaPlaying || soundRules) && !appVideo && hasCachedState && cachedAnyMedia &&
                (DWORD)(nowTick - lastAudioDetectedTick) < AUDIO_GRACE_PERIOD_MS) {
         // Audio was detected recently but this scan found no audible audio.
         // This happens during quiet passages in video audio where the peak
@@ -1579,8 +1661,8 @@ int UpdateMediaMonitorStates(int mediaOnMonitor[MAX_MONITOR_COUNT]) {
         for (int i = 0; i < ctx.audioActiveProcessNameCount; i++) {
             LogMessage("Media detection: audible process '%s'", ctx.audioActiveProcessNames[i]);
         }
-        LogMessage("Media monitor detection: mask=0x%08X (displayRequired=%d, discordStream=%d)",
-                   mask, ctx.displayRequired, ctx.discordStreaming);
+        LogMessage("Media monitor detection: mask=0x%08X (displayRequired=%d, appVideo=%d)",
+                   mask, ctx.displayRequired, appVideo);
         lastLoggedMask = mask;
     }
 
@@ -1869,12 +1951,66 @@ void OpenConfigFileLocation() {
     ShellExecuteA(NULL, "open", "explorer.exe", selectCmd, NULL, SW_SHOW);
 }
 
+// Offer apps that have an open window, so users don't need to know exe names
+BOOL CALLBACK AddOpenAppCallback(HWND hWnd, LPARAM lParam) {
+    HWND hCombo = (HWND)lParam;
+    char name[MAX_PATH] = {0};
+    if (!IsWindowVisible(hWnd) || IsWindowCloakedCompat(hWnd) || GetWindowTextLengthA(hWnd) == 0 ||
+        (GetWindowLongPtr(hWnd, GWL_EXSTYLE) & WS_EX_TOOLWINDOW) != 0 || IsShellSurfaceWindow(hWnd) ||
+        !GetProcessNameFromHwnd(hWnd, name, sizeof(name))) {
+        return TRUE;
+    }
+    ResolveStoreAppProcessName(hWnd, name, sizeof(name));
+    if (_stricmp(name, "ApplicationFrameHost.exe") != 0 &&
+        SendMessageA(hCombo, CB_FINDSTRINGEXACT, (WPARAM)-1, (LPARAM)name) == CB_ERR) {
+        SendMessageA(hCombo, CB_ADDSTRING, 0, (LPARAM)name);
+    }
+    return TRUE;
+}
+
+// The app chosen in the settings dialog; typed names may leave out ".exe"
+void GetSelectedRuleApp(HWND hDlg, int fromList, char* app, int size) {
+    HWND hCombo = GetDlgItem(hDlg, IDC_RULE_APP_COMBO);
+    app[0] = '\0';
+    LRESULT sel = fromList ? SendMessageA(hCombo, CB_GETCURSEL, 0, 0) : CB_ERR;
+    if (sel != CB_ERR) {
+        if (SendMessageA(hCombo, CB_GETLBTEXTLEN, sel, 0) < size) {
+            SendMessageA(hCombo, CB_GETLBTEXT, sel, (LPARAM)app);
+        }
+    } else {
+        GetWindowTextA(hCombo, app, size);
+    }
+
+    char* start = app;
+    while (*start == ' ') start++;
+    memmove(app, start, strlen(start) + 1);
+    size_t len = strlen(app);
+    while (len > 0 && app[len - 1] == ' ') app[--len] = '\0';
+    if (len > 0 && !strchr(app, '.') && len + 5 <= (size_t)size) strcat_s(app, size, ".exe");
+}
+
 LRESULT CALLBACK SettingsDialogProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) {
     switch (message) {
         case WM_COMMAND:
         {
             int wmId = LOWORD(wParam);
             switch (wmId) {
+                case IDC_RULE_APP_COMBO:
+                    if (HIWORD(wParam) == CBN_SELCHANGE || HIWORD(wParam) == CBN_EDITCHANGE) {
+                        char app[MAX_APP_NAME];
+                        GetSelectedRuleApp(hWnd, HIWORD(wParam) == CBN_SELCHANGE, app, sizeof(app));
+                        SendDlgItemMessageA(hWnd, IDC_RULE_MODE_COMBO, CB_SETCURSEL,
+                                            GetAppRuleMode(&g_editRules, app), 0);
+                    }
+                    break;
+                case IDC_RULE_MODE_COMBO:
+                    if (HIWORD(wParam) == CBN_SELCHANGE) {
+                        char app[MAX_APP_NAME];
+                        GetSelectedRuleApp(hWnd, 0, app, sizeof(app));
+                        LRESULT mode = SendDlgItemMessageA(hWnd, IDC_RULE_MODE_COMBO, CB_GETCURSEL, 0, 0);
+                        if (mode != CB_ERR) SetAppRule(&g_editRules, app, (RuleMode)mode);
+                    }
+                    break;
                 case IDC_APPLY_BTN:
                     ApplySettings(hWnd);
                     break;
@@ -1890,6 +2026,11 @@ LRESULT CALLBACK SettingsDialogProc(HWND hWnd, UINT message, WPARAM wParam, LPAR
             }
             return 0;
         }
+        case WM_CTLCOLORSTATIC:
+            // Labels and checkboxes on the window's own background color
+            SetBkColor((HDC)wParam, GetSysColor(COLOR_WINDOW));
+            SetTextColor((HDC)wParam, GetSysColor(COLOR_WINDOWTEXT));
+            return (LRESULT)GetSysColorBrush(COLOR_WINDOW);
         case WM_CLOSE:
             LogMessage("Settings: Dialog closed via WM_CLOSE");
             DestroyWindow(hWnd);
@@ -2056,6 +2197,33 @@ void ShowSettingsDialog() {
                      margin, y, checkboxWidth, controlHeight, g_hSettingsDialog, (HMENU)IDC_MUTED_MEDIA_CHECK, hMod, NULL);
         y += rowHeight + ScaleDPI(5);
 
+        HWND hRuleLabel = CreateWindowA("STATIC", "Keep the screen on for this app:",
+                     WS_CHILD | WS_VISIBLE,
+                     margin, y, checkboxWidth, controlHeight, g_hSettingsDialog, NULL, hMod, NULL);
+        y += controlHeight + ScaleDPI(2);
+        HWND hRuleApp = CreateWindowA("COMBOBOX", "",
+                     WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWN | CBS_SORT | CBS_AUTOHSCROLL,
+                     margin, y, ScaleDPI(200), ScaleDPI(260),
+                     g_hSettingsDialog, (HMENU)IDC_RULE_APP_COMBO, hMod, NULL);
+        HWND hRuleMode = CreateWindowA("COMBOBOX", "",
+                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                     margin + ScaleDPI(210), y, ScaleDPI(130), ScaleDPI(160),
+                     g_hSettingsDialog, (HMENU)IDC_RULE_MODE_COMBO, hMod, NULL);
+        y += rowHeight + ScaleDPI(10);
+
+        g_editRules = g_app.config.appRules;
+        for (int i = 0; i < g_editRules.count; i++) {
+            SendMessageA(hRuleApp, CB_ADDSTRING, 0, (LPARAM)g_editRules.rules[i].app);
+        }
+        EnumWindows(AddOpenAppCallback, (LPARAM)hRuleApp);
+        for (int i = 0; i < RULE_COUNT; i++) {
+            SendMessageA(hRuleMode, CB_ADDSTRING, 0, (LPARAM)g_ruleLabels[i]);
+        }
+        SendMessageA(hRuleApp, CB_SETCURSEL, 0, 0);
+        char firstApp[MAX_APP_NAME];
+        GetSelectedRuleApp(g_hSettingsDialog, 1, firstApp, sizeof(firstApp));
+        SendMessageA(hRuleMode, CB_SETCURSEL, GetAppRuleMode(&g_editRules, firstApp), 0);
+
         HWND hMonitorsLabel = CreateWindowA("STATIC", "Monitors:",
                      WS_CHILD | WS_VISIBLE,
                      margin, y, ScaleDPI(100), controlHeight, g_hSettingsDialog, NULL, hMod, NULL);
@@ -2117,6 +2285,9 @@ void ShowSettingsDialog() {
             SendMessageA(hPixelShiftLabel, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
             SendMessageA(hPixelShiftEdit, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
             SendMessageA(hPixelShiftUpDown, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
+            SendMessageA(hRuleLabel, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
+            SendMessageA(hRuleApp, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
+            SendMessageA(hRuleMode, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
             SendMessageA(hMonitorsLabel, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
             SendMessageA(hApplyBtn, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
             SendMessageA(hConfigBtn, WM_SETFONT, (WPARAM)g_hSettingsFont, TRUE);
@@ -2140,6 +2311,9 @@ void ShowSettingsDialog() {
                    "Detect media playback per monitor instead of globally. Only blocks the screen saver on the monitor where media is actually playing, so playback on a non-OLED display won't keep the OLED awake.");
         AddTooltip(g_hSettingsDialog, hMutedMediaCheck,
                    "Block the screen saver even when media is muted or inaudible (e.g. muted video, OBS replay buffer). When off, only audible media prevents the screen saver.");
+        AddTooltip(g_hSettingsDialog, hRuleMode,
+                   "When this app may keep the screen it is on from going dark. "
+                   "'Only for video' needs hardware acceleration in the app. Click Apply to save.");
         AddTooltip(g_hSettingsDialog, hPixelShiftEdit,
                    "Expand the screen saver window beyond the monitor bounds by this many pixels on each side. "
                    "Use 4-8 on QD-OLED panels (e.g. Alienware) to prevent hardware pixel shift from exposing the desktop edge. (0 = disabled)");
@@ -2198,6 +2372,8 @@ void ApplySettings(HWND hWnd) {
     GetDlgItemTextA(hWnd, IDC_PIXELSHIFT_EDIT, buffer, 32);
     g_app.config.pixelShiftCompensation = atoi(buffer);
     ClampConfigValues();
+    g_app.config.appRules = g_editRules;
+    ResetMediaDetectionCache();
 
     for (int i = 0; i < g_monitorCount; i++) {
         int wasEnabled = g_app.config.monitorsEnabled[i];
@@ -2305,7 +2481,7 @@ int HandleCreation(HWND hWnd) {
     g_app.config.perMonitorInputDetection = 0;
             g_app.config.perMonitorMediaDetection = 1;
             g_app.config.blockOnMutedMedia = 0;
-            g_app.config.discordMode = DISCORD_MODE_STREAM;
+            SetDefaultAppRules(&g_app.config.appRules);
             for (int i = 0; i < MAX_MONITOR_COUNT; i++) {
         g_app.config.monitorsEnabled[i] = 1;
     }
