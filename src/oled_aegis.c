@@ -2621,6 +2621,23 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
             LogMessage("Display configuration changed");
 
+            // A resolution change on one monitor moves the others. Carry each
+            // monitor's idle timer and dark state over by device path, so only
+            // newly connected monitors start fresh.
+            time_t now = time(NULL);
+            time_t inputTimes[MAX_MONITOR_COUNT];
+            int wasActive[MAX_MONITOR_COUNT] = {0};
+            for (int i = 0; i < g_monitorCount; i++) {
+                inputTimes[i] = now;
+                for (int j = 0; j < oldMonitorCount; j++) {
+                    if (strcmp(oldMonitors[j].monitorDevicePath, g_monitors[i].monitorDevicePath) == 0) {
+                        inputTimes[i] = g_monitorStates[j].lastInputTime;
+                        wasActive[i] = g_monitorStates[j].screenSaverActive;
+                        break;
+                    }
+                }
+            }
+
             // Destroy all screen saver windows first
             for (int i = 0; i < MAX_MONITOR_COUNT; i++) {
                 if (g_monitorStates[i].hScreenSaverWnd) {
@@ -2634,17 +2651,24 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
             EnsureCursorVisible("display configuration changed");
 
-            // Load config to get per-device settings
+            // Load config to get per-device settings (monitors not in it are enabled)
+            for (int i = 0; i < MAX_MONITOR_COUNT; i++) {
+                g_app.config.monitorsEnabled[i] = 1;
+            }
             LoadConfig();
 
             // Reinitialize monitor states
-            time_t now = time(NULL);
             for (int i = 0; i < g_monitorCount; i++) {
-                g_monitorStates[i].lastInputTime = now;
+                g_monitorStates[i].lastInputTime = inputTimes[i];
                 g_monitorStates[i].screenSaverActive = 0;
                 g_monitorStates[i].enabled = g_app.config.monitorsEnabled[i];
                 g_monitorStates[i].hScreenSaverWnd = NULL;
             }
+            for (int i = 0; i < g_monitorCount; i++) {
+                if (wasActive[i]) ShowScreenSaverOnMonitor(i, 0);
+            }
+            g_app.screenSaverActive = IsAnyMonitorActive();
+            UpdateTrayIcon(g_app.screenSaverActive);
 
             // If settings dialog is open, close and reopen to refresh monitor list
             if (g_hSettingsDialog) {
