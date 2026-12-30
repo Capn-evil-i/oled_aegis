@@ -6,3 +6,6 @@
 
 IDI_ICON_ACTIVE   ICON "..\\images\\oled_aegis_active.ico"
 IDI_ICON_INACTIVE ICON "..\\images\\oled_aegis_inactive.ico"
+
+// Per-monitor DPI awareness: the screen saver covers every pixel at any scaling
+1 24 "oled_aegis.manifest"

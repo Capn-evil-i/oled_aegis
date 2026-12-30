@@ -12,11 +12,14 @@
 #include <mmdeviceapi.h>
 #include <audiopolicy.h>
 #include <endpointvolume.h>
+#include <pdh.h>
+#include <pdhmsg.h>
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "powrprof.lib")
 #pragma comment(lib, "psapi.lib")
 #pragma comment(lib, "dwmapi.lib")
 #pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "pdh.lib")
 
 // The MMDevice / audio-session GUIDs are only extern-declared in the SDK
 // headers, not DEFINE_GUID'd, so they don't resolve at link time. INITGUID is
@@ -71,6 +74,11 @@ DEFINE_GUID(IID_IAudioMeterInformation,   0xC02216F6, 0x8C67, 0x4B5B, 0x9D, 0x00
 #define MEDIA_DETECTION_CACHE_MS        2000    // Cache media-window scans to keep timer work light
 #define AUDIO_ACTIVE_PEAK_THRESHOLD     0.0001f // Ignore paused/silent sessions that remain "active"
 #define AUDIO_GRACE_PERIOD_MS           30000   // Keep media state during brief audio silence (quiet passages)
+#define MEDIA_WAKE_DELAY_MS             4500    // Media must last this long to wake a dark monitor (ignores notification sounds)
+#define DISCORD_STREAM_GRACE_MS         10000   // Keep stream state across short gaps in video decoding
+#define DISCORD_MODE_IGNORE             0       // Discord never blocks the screen saver
+#define DISCORD_MODE_STREAM             1       // Only while Discord is decoding video (stream/camera)
+#define DISCORD_MODE_AUDIO              2       // Also whenever Discord is making sound (any call)
 #define CURSOR_COUNTER_MAX_ATTEMPTS     16      // Safety bound when normalizing ShowCursor's counter
 #define TOPMOST_REFRESH_INTERVAL_MS     5000    // Reassert topmost occasionally, not every timer tick
 #define MAX_ACTIVE_AUDIO_PIDS           64      // Upper bound on concurrently active audio sessions we track
@@ -111,6 +119,7 @@ int FindMonitorByDevicePath(const char* devicePath);
 int FindPrimaryMonitorIndex();
 int IsAnyMonitorEnabled();
 int GetProcessNameFromHwnd(HWND hWnd, char* buffer, int bufferSize);
+int GetProcessNameFromPid(DWORD pid, char* buffer, int bufferSize);
 int UpdateMediaMonitorStates(int mediaOnMonitor[MAX_MONITOR_COUNT]);
 void ResetMediaDetectionCache();
 
@@ -145,6 +154,7 @@ typedef struct {
     int perMonitorInputDetection;
     int perMonitorMediaDetection;
     int blockOnMutedMedia;
+    int discordMode;
     int pixelShiftCompensation;
 } Config;
 
@@ -199,6 +209,7 @@ void ClampConfigValues() {
     g_app.config.perMonitorInputDetection = g_app.config.perMonitorInputDetection ? 1 : 0;
     g_app.config.perMonitorMediaDetection = g_app.config.perMonitorMediaDetection ? 1 : 0;
     g_app.config.blockOnMutedMedia = g_app.config.blockOnMutedMedia ? 1 : 0;
+    g_app.config.discordMode = ClampInt(g_app.config.discordMode, DISCORD_MODE_IGNORE, DISCORD_MODE_AUDIO);
 }
 
 int IsAppUiActive() {
@@ -665,6 +676,8 @@ void LoadConfig() {
                     g_app.config.perMonitorMediaDetection = atoi(value);
                 } else if (strcmp(key, "blockOnMutedMedia") == 0) {
                     g_app.config.blockOnMutedMedia = atoi(value);
+                } else if (strcmp(key, "discordMode") == 0) {
+                    g_app.config.discordMode = atoi(value);
                 } else if (strcmp(key, "pixelShiftCompensation") == 0) {
                     g_app.config.pixelShiftCompensation = atoi(value);
                 } else if (strncmp(key, "monitorEnabled_", 15) == 0) {
@@ -734,6 +747,7 @@ void SaveConfig() {
         fprintf(f, "perMonitorInputDetection=%d\n", g_app.config.perMonitorInputDetection);
         fprintf(f, "perMonitorMediaDetection=%d\n", g_app.config.perMonitorMediaDetection);
         fprintf(f, "blockOnMutedMedia=%d\n", g_app.config.blockOnMutedMedia);
+        fprintf(f, "discordMode=%d\n", g_app.config.discordMode);
         fprintf(f, "pixelShiftCompensation=%d\n", g_app.config.pixelShiftCompensation);
         // Save monitor settings using persistent device path as key, with comment showing friendly name
         for (int i = 0; i < g_monitorCount; i++) {
@@ -890,17 +904,7 @@ int GetProcessNameFromHwnd(HWND hWnd, char* buffer, int bufferSize) {
     GetWindowThreadProcessId(hWnd, &pid);
     if (pid == 0) return 0;
 
-    HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pid);
-    if (!hProcess) {
-        // Try with fewer permissions
-        hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-        if (!hProcess) return 0;
-    }
-
-    DWORD result = GetModuleBaseNameA(hProcess, NULL, buffer, bufferSize);
-    CloseHandle(hProcess);
-
-    return result > 0 ? 1 : 0;
+    return GetProcessNameFromPid(pid, buffer, bufferSize);
 }
 
 // Case-insensitive substring search (MSVC _strnicmp-based)
@@ -981,6 +985,31 @@ int IsKnownMediaProcess(const char* processName) {
         mediaProcesses,
         (int)(sizeof(mediaProcesses) / sizeof(mediaProcesses[0]))
     );
+}
+
+int IsDiscordProcess(const char* processName) {
+    static const char* const names[] = {
+        "Discord.exe", "DiscordPTB.exe", "DiscordCanary.exe", "vesktop.exe"
+    };
+    return ProcessNameMatchesAny(processName, names, (int)(sizeof(names) / sizeof(names[0])));
+}
+
+// Music players: sound from these never means there is something to watch.
+int IsAudioOnlyProcess(const char* processName) {
+    static const char* const names[] = {
+        "Spotify.exe", "iTunes.exe", "AppleMusic.exe", "TIDAL.exe", "Deezer.exe",
+        "foobar2000.exe", "MusicBee.exe", "AIMP.exe", "winamp.exe"
+    };
+    return ProcessNameMatchesAny(processName, names, (int)(sizeof(names) / sizeof(names[0])));
+}
+
+// Desktop and taskbar windows. The desktop spans every monitor, so its center
+// can land on a monitor nobody is using.
+int IsShellSurfaceWindow(HWND hWnd) {
+    char cls[64] = {0};
+    GetClassNameA(hWnd, cls, sizeof(cls));
+    return strcmp(cls, "Progman") == 0 || strcmp(cls, "WorkerW") == 0 ||
+           strcmp(cls, "Shell_TrayWnd") == 0 || strcmp(cls, "Shell_SecondaryTrayWnd") == 0;
 }
 
 // Title hints for VIDEO playback sites. Audio-only services (Spotify,
@@ -1086,6 +1115,8 @@ typedef struct {
     int mediaOnMonitor[MAX_MONITOR_COUNT];
     char audioActiveProcessNames[MAX_ACTIVE_AUDIO_PIDS][MAX_PATH];
     int audioActiveProcessNameCount;
+    int displayRequired;   // something is asking Windows to keep the display on
+    int discordStreaming;  // Discord is decoding video
     // Diagnostic info: all browser windows with active audio, collected during
     // enumeration and logged once in UpdateMediaMonitorStates when the mask changes.
     // This avoids per-tick log spam and shows both matching and non-matching windows.
@@ -1102,23 +1133,6 @@ int IsAudioActiveProcessName(const MediaEnumContext* ctx, const char* processNam
         }
     }
     return 0;
-}
-
-// Returns 1 if every audio-active process is a known browser. Used to decide
-// whether to skip the block-all fallback: when a browser has active audio but
-// no window title matches a video hint (e.g. video in a background tab), we
-// can't determine which monitor is playing. For browsers, not blocking is
-// preferable to blocking everything, since the user's use case is to let the
-// OLED sleep when video plays elsewhere. For non-browser apps (unknown apps,
-// media players with minimized windows), we keep the safe block-all fallback.
-int AllAudioActiveAreBrowsers(const MediaEnumContext* ctx) {
-    if (ctx->audioActiveProcessNameCount == 0) return 0;
-    for (int i = 0; i < ctx->audioActiveProcessNameCount; i++) {
-        if (!IsKnownBrowserProcess(ctx->audioActiveProcessNames[i])) {
-            return 0;
-        }
-    }
-    return 1;
 }
 
 // Collect exe names of processes with an ACTIVE audio session on the default
@@ -1276,6 +1290,70 @@ void MarkMediaWindowMonitors(MediaEnumContext* ctx, const RECT* windowRect) {
     }
 }
 
+// Returns 1 while Discord is decoding video on the GPU, i.e. a stream or camera
+// is being watched. A plain voice call decodes no video. Reads the same "GPU
+// Engine" counters as Task Manager; the query stays open because utilization is
+// computed between two consecutive samples.
+int IsDiscordStreaming() {
+    static PDH_HQUERY query = NULL;
+    static PDH_HCOUNTER counter = NULL;
+    static int failed = 0;
+    static int everSeen = 0;
+    static DWORD lastSeenTick = 0;
+
+    if (failed) return 0;
+    if (!query) {
+        PDH_STATUS st = PdhOpenQueryW(NULL, 0, &query);
+        if (st == ERROR_SUCCESS) {
+            st = PdhAddEnglishCounterW(query, L"\\GPU Engine(*)\\Utilization Percentage", 0, &counter);
+        }
+        if (st != ERROR_SUCCESS) {
+            LogMessage("Discord: GPU counters unavailable (0x%08X), stream detection off", (unsigned)st);
+            if (query) PdhCloseQuery(query);
+            query = NULL;
+            failed = 1;
+            return 0;
+        }
+    }
+
+    DWORD nowTick = GetTickCount();
+    if (PdhCollectQueryData(query) == ERROR_SUCCESS) {
+        DWORD size = 0, count = 0;
+        PDH_FMT_COUNTERVALUE_ITEM_W* items = NULL;
+        if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &size, &count, NULL) == (PDH_STATUS)PDH_MORE_DATA &&
+            (items = malloc(size)) != NULL &&
+            PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &size, &count, items) == ERROR_SUCCESS) {
+            for (DWORD i = 0; i < count; i++) {
+                DWORD pid = 0;
+                char name[MAX_PATH];
+                if (items[i].FmtValue.CStatus != PDH_CSTATUS_VALID_DATA &&
+                    items[i].FmtValue.CStatus != PDH_CSTATUS_NEW_DATA) continue;
+                if (items[i].FmtValue.doubleValue <= 0.0) continue;
+                const WCHAR* engine = wcsstr(items[i].szName, L"engtype_");
+                // AMD reports decode and encode together as "Video Codec"
+                if (!engine || (_wcsnicmp(engine + 8, L"VideoDecode", 11) != 0 &&
+                                _wcsnicmp(engine + 8, L"Video Codec", 11) != 0)) continue;
+                if (swscanf_s(items[i].szName, L"pid_%lu_", &pid) != 1) continue;
+                if (GetProcessNameFromPid(pid, name, sizeof(name)) && IsDiscordProcess(name)) {
+                    lastSeenTick = nowTick;
+                    everSeen = 1;
+                    break;
+                }
+            }
+        }
+        free(items);
+    }
+
+    return everSeen && (DWORD)(nowTick - lastSeenTick) < DISCORD_STREAM_GRACE_MS;
+}
+
+// Store apps are hosted by ApplicationFrameHost.exe; look inside for the app.
+void ResolveStoreAppProcessName(HWND hWnd, char* processName, int size) {
+    if (_stricmp(processName, "ApplicationFrameHost.exe") != 0) return;
+    HWND hCore = FindWindowExW(hWnd, NULL, L"Windows.UI.Core.CoreWindow", NULL);
+    if (hCore) GetProcessNameFromHwnd(hCore, processName, size);
+}
+
 BOOL CALLBACK EnumMediaWindowCallback(HWND hWnd, LPARAM lParam) {
     MediaEnumContext* ctx = (MediaEnumContext*)lParam;
 
@@ -1284,7 +1362,9 @@ BOOL CALLBACK EnumMediaWindowCallback(HWND hWnd, LPARAM lParam) {
     }
 
     LONG_PTR exStyle = GetWindowLongPtr(hWnd, GWL_EXSTYLE);
-    if ((exStyle & WS_EX_TOOLWINDOW) != 0) {
+    // WS_EX_TRANSPARENT: click-through overlays (Discord, NVIDIA) cover a whole
+    // monitor without showing anything.
+    if ((exStyle & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT)) != 0 || IsShellSurfaceWindow(hWnd)) {
         return TRUE;
     }
 
@@ -1302,17 +1382,33 @@ BOOL CALLBACK EnumMediaWindowCallback(HWND hWnd, LPARAM lParam) {
         return TRUE;
     }
 
-    // A window only counts as media if its process is actually emitting audio.
-    // We match by exe name (not PID) because Chromium browsers run multi-process:
-    // the audio session belongs to the renderer process, while the window belongs
-    // to the main process both share the same exe name. This also handles
-    // single-process players (VLC, mpv) where name match == PID match.
-    if (!IsAudioActiveProcessName(ctx, processName)) {
-        return TRUE;
-    }
+    ResolveStoreAppProcessName(hWnd, processName, sizeof(processName));
 
     char title[512] = {0};
     GetWindowTextA(hWnd, title, sizeof(title));
+
+    // We match audio by exe name (not PID) because Chromium browsers run
+    // multi-process: the audio session belongs to a child process, while the
+    // window belongs to the main process. Both share the same exe name.
+    int audible = IsAudioActiveProcessName(ctx, processName);
+
+    if (IsDiscordProcess(processName)) {
+        int block = strcmp(title, "Discord Overlay") != 0 &&
+            ((g_app.config.discordMode >= DISCORD_MODE_STREAM && ctx->discordStreaming) ||
+             (g_app.config.discordMode == DISCORD_MODE_AUDIO && ctx->displayRequired && audible));
+        if (block) MarkMediaWindowMonitors(ctx, &rect);
+        return TRUE;
+    }
+
+    if (!ctx->displayRequired || IsAudioOnlyProcess(processName)) {
+        return TRUE;
+    }
+
+    // Silent windows only count if the user opted in, and then only when they
+    // look like video.
+    if (!audible && !g_app.config.blockOnMutedMedia) {
+        return TRUE;
+    }
 
     int matched = IsMediaCandidateWindow(processName, title);
 
@@ -1320,14 +1416,16 @@ BOOL CALLBACK EnumMediaWindowCallback(HWND hWnd, LPARAM lParam) {
     // regardless of whether they matched a hint. This is logged once in
     // UpdateMediaMonitorStates when the mask changes, so the user can see
     // ALL browser windows (including the one playing video) without per-tick spam.
-    if (IsKnownBrowserProcess(processName) && title[0] && ctx->browserWindowCount < MAX_BROWSER_WINDOW_INFO) {
+    if (audible && IsKnownBrowserProcess(processName) && title[0] && ctx->browserWindowCount < MAX_BROWSER_WINDOW_INFO) {
         int idx = ctx->browserWindowCount++;
         strncpy(ctx->browserTitles[idx], title, 255);
         ctx->browserTitles[idx][255] = '\0';
         ctx->browserMatched[idx] = matched;
     }
 
-    if (!matched) {
+    // An audible non-browser app we don't recognize (a game, an unknown player)
+    // blocks the monitor it is on, and only that one.
+    if (!matched && (!audible || IsKnownBrowserProcess(processName))) {
         return TRUE;
     }
 
@@ -1341,12 +1439,28 @@ void ResetMediaDetectionCache() {
     g_mediaCacheInvalidated = 1;
 }
 
-// Fills mediaOnMonitor[] with 1 for each monitor hosting a visible media window.
-// Uses the cheap ES_DISPLAY_REQUIRED gate to skip enumeration when nothing is
-// playing, and caches the scan for MEDIA_DETECTION_CACHE_MS to keep the timer
-// light. Returns 1 if any monitor has media. If media is playing globally but
-// no candidate window maps to a monitor, falls back to blocking all enabled
-// monitors (safe default so unknown apps are never covered).
+// Returns 1 once media has been present on a dark monitor long enough to be
+// real playback, so a notification sound doesn't light the monitor up. Call on
+// every timer tick for each enabled monitor.
+int ShouldMediaWakeMonitor(int monitorIndex, int hasMedia) {
+    static DWORD since[MAX_MONITOR_COUNT] = {0};
+    static int pending[MAX_MONITOR_COUNT] = {0};
+
+    if (!hasMedia || !g_monitorStates[monitorIndex].screenSaverActive) {
+        pending[monitorIndex] = 0;
+        return 0;
+    }
+    if (!pending[monitorIndex]) {
+        pending[monitorIndex] = 1;
+        since[monitorIndex] = GetTickCount();
+    }
+    return (DWORD)(GetTickCount() - since[monitorIndex]) >= MEDIA_WAKE_DELAY_MS;
+}
+
+// Fills mediaOnMonitor[] with 1 for each monitor hosting a visible media window
+// and returns 1 if any does. The scan is cached for MEDIA_DETECTION_CACHE_MS to
+// keep the timer light. A monitor is only blocked by a window that is on it:
+// media that can't be tied to a window blocks nothing.
 int UpdateMediaMonitorStates(int mediaOnMonitor[MAX_MONITOR_COUNT]) {
     static DWORD lastLoggedMask = (DWORD)-1;
     static DWORD lastScanTick = 0;
@@ -1386,8 +1500,9 @@ int UpdateMediaMonitorStates(int mediaOnMonitor[MAX_MONITOR_COUNT]) {
     lastScanTick = nowTick;
 
     int globalMediaPlaying = IsMediaPlaying();
+    int discordStreaming = g_app.config.discordMode != DISCORD_MODE_IGNORE && IsDiscordStreaming();
 
-    if (!globalMediaPlaying) {
+    if (!globalMediaPlaying && !discordStreaming) {
         for (int i = 0; i < MAX_MONITOR_COUNT; i++) {
             cachedMediaOnMonitor[i] = 0;
         }
@@ -1401,14 +1516,15 @@ int UpdateMediaMonitorStates(int mediaOnMonitor[MAX_MONITOR_COUNT]) {
         return 0;
     }
 
-    int localMediaOnMonitor[MAX_MONITOR_COUNT] = {0};
     MediaEnumContext ctx = {0};
+    ctx.displayRequired = globalMediaPlaying;
+    ctx.discordStreaming = discordStreaming;
     ctx.audioActiveProcessNameCount = CollectActiveAudioProcessNames(
         ctx.audioActiveProcessNames, MAX_ACTIVE_AUDIO_PIDS);
 
     if (ctx.audioActiveProcessNameCount > 0) {
         lastAudioDetectedTick = nowTick;
-    } else if (hasCachedState && cachedAnyMedia &&
+    } else if (globalMediaPlaying && !discordStreaming && hasCachedState && cachedAnyMedia &&
                (DWORD)(nowTick - lastAudioDetectedTick) < AUDIO_GRACE_PERIOD_MS) {
         // Audio was detected recently but this scan found no audible audio.
         // This happens during quiet passages in video audio where the peak
@@ -1437,59 +1553,8 @@ int UpdateMediaMonitorStates(int mediaOnMonitor[MAX_MONITOR_COUNT]) {
 
     EnumWindows(EnumMediaWindowCallback, (LPARAM)&ctx);
 
-    int mappedMonitorCount = 0;
     for (int i = 0; i < g_monitorCount; i++) {
-        if (ctx.mediaOnMonitor[i]) {
-            localMediaOnMonitor[i] = 1;
-            mediaOnMonitor[i] = 1;
-            mappedMonitorCount++;
-        }
-    }
-
-    int usedGlobalFallback = 0;
-    int skippedFallbackForBrowser = 0;
-    int skippedFallbackForNoAudio = 0;
-    if (mappedMonitorCount == 0) {
-        if (ctx.audioActiveProcessNameCount == 0) {
-            // ES_DISPLAY_REQUIRED is set but no audible audio is detected on the
-            // default render endpoint. This happens with muted video, OBS replay
-            // buffer, or other apps that call SetThreadExecutionState without
-            // producing audio.
-            if (g_app.config.blockOnMutedMedia) {
-                // User opted in to blocking on muted/silent media. Conservatively
-                // block all enabled monitors.
-                for (int i = 0; i < g_monitorCount; i++) {
-                    if (g_monitorStates[i].enabled) {
-                        mediaOnMonitor[i] = 1;
-                    }
-                }
-                usedGlobalFallback = 1;
-            } else {
-                // No audible media is playing, let the screen saver activate.
-                skippedFallbackForNoAudio = 1;
-                LogMessage("Media detection: ES_DISPLAY_REQUIRED set but no audible audio detected: skipping fallback");
-            }
-        } else if (AllAudioActiveAreBrowsers(&ctx)) {
-            // All audio-active processes are known browsers, but no window title
-            // matched a video hint. This typically means video is playing in a
-            // background tab - the window title shows the active tab, not the
-            // playing one. We can't determine which monitor is playing, so
-            // rather than blocking all monitors (which would defeat per-monitor
-            // detection), we skip the fallback and let the screen saver activate.
-            // The user can always move the mouse to dismiss it if needed.
-            skippedFallbackForBrowser = 1;
-            LogMessage("Media detection: no title hint match, all audio-active processes are browsers: skipping fallback");
-        } else {
-            // Non-browser audio (unknown app, media player with minimized window,
-            // audio on non-default device). Conservatively block all enabled
-            // monitors to avoid covering playback.
-            for (int i = 0; i < g_monitorCount; i++) {
-                if (g_monitorStates[i].enabled) {
-                    mediaOnMonitor[i] = 1;
-                }
-            }
-            usedGlobalFallback = 1;
-        }
+        mediaOnMonitor[i] = ctx.mediaOnMonitor[i];
     }
 
     DWORD mask = 0;
@@ -1511,8 +1576,11 @@ int UpdateMediaMonitorStates(int mediaOnMonitor[MAX_MONITOR_COUNT]) {
                        ctx.browserMatched[i] ? "MATCHED  " : "no hint  ",
                        ctx.browserTitles[i]);
         }
-        LogMessage("Media monitor detection: mask=0x%08X (activeAudioNames=%d, fallback=%d, browserSkip=%d, noAudioSkip=%d, browserWindows=%d)",
-                   mask, ctx.audioActiveProcessNameCount, usedGlobalFallback, skippedFallbackForBrowser, skippedFallbackForNoAudio, ctx.browserWindowCount);
+        for (int i = 0; i < ctx.audioActiveProcessNameCount; i++) {
+            LogMessage("Media detection: audible process '%s'", ctx.audioActiveProcessNames[i]);
+        }
+        LogMessage("Media monitor detection: mask=0x%08X (displayRequired=%d, discordStream=%d)",
+                   mask, ctx.displayRequired, ctx.discordStreaming);
         lastLoggedMask = mask;
     }
 
@@ -2237,6 +2305,7 @@ int HandleCreation(HWND hWnd) {
     g_app.config.perMonitorInputDetection = 0;
             g_app.config.perMonitorMediaDetection = 1;
             g_app.config.blockOnMutedMedia = 0;
+            g_app.config.discordMode = DISCORD_MODE_STREAM;
             for (int i = 0; i < MAX_MONITOR_COUNT; i++) {
         g_app.config.monitorsEnabled[i] = 1;
     }
@@ -2337,7 +2406,7 @@ void HandleTimeout(WPARAM wParam) {
                     }
                 }
 
-                if (!isOledWindow) {
+                if (!isOledWindow && !IsShellSurfaceWindow(hFg)) {
                     RECT rect;
                     GetWindowRect(hFg, &rect);
                     int fgMonitorIndex = GetMonitorIndexFromRect(rect);
@@ -2354,13 +2423,15 @@ void HandleTimeout(WPARAM wParam) {
             int idleSeconds = (int)(now - g_monitorStates[i].lastInputTime);
             int monitorHasMedia = usePerMonitorMedia ? mediaOnMonitor[i] : mediaPlaying;
 
+            int mediaWake = ShouldMediaWakeMonitor(i, monitorHasMedia);
+
             if (!monitorHasMedia && idleSeconds >= g_app.config.idleTimeout) {
                 if (!g_monitorStates[i].screenSaverActive) {
                     LogMessage("Timer: Activating screen saver on monitor %d (idle: %ds)", i, idleSeconds);
                     ShowScreenSaverOnMonitor(i, 0);
                 }
             } else if (g_monitorStates[i].screenSaverActive && !inManualCooldown) {
-                if (monitorHasMedia) {
+                if (mediaWake) {
                     LogMessage("Timer: Deactivating screen saver on monitor %d (media detected)", i);
                     HideScreenSaverOnMonitor(i);
                 } else if (idleSeconds < IDLE_DEACTIVATE_THRESHOLD_SEC) {
@@ -2410,8 +2481,9 @@ void HandleTimeout(WPARAM wParam) {
                 for (int i = 0; i < g_monitorCount; i++) {
                     if (!g_monitorStates[i].enabled) continue;
 
+                    int mediaWake = ShouldMediaWakeMonitor(i, mediaOnMonitor[i]);
                     if (mediaOnMonitor[i]) {
-                        if (g_monitorStates[i].screenSaverActive) {
+                        if (mediaWake) {
                             LogMessage("Timer: Deactivating screen saver on monitor %d (media detected)", i);
                             HideScreenSaverOnMonitor(i);
                         }
@@ -2529,7 +2601,25 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
             break;
 
         case WM_DISPLAYCHANGE:
-            LogMessage("Display configuration changed - re-enumerating monitors");
+        {
+            // Games send this for mode changes that leave the layout as it was.
+            // Keep the dark monitors dark and the idle timers running then.
+            static MonitorInfo oldMonitors[MAX_MONITOR_COUNT];
+            int oldMonitorCount = g_monitorCount;
+            memcpy(oldMonitors, g_monitors, sizeof(oldMonitors));
+            EnumerateMonitors();
+
+            int sameLayout = oldMonitorCount == g_monitorCount;
+            for (int i = 0; sameLayout && i < g_monitorCount; i++) {
+                sameLayout = EqualRect(&oldMonitors[i].rect, &g_monitors[i].rect) &&
+                             strcmp(oldMonitors[i].monitorDevicePath, g_monitors[i].monitorDevicePath) == 0;
+            }
+            if (sameLayout) {
+                LogMessage("Display change with identical layout - ignored");
+                break;
+            }
+
+            LogMessage("Display configuration changed");
 
             // Destroy all screen saver windows first
             for (int i = 0; i < MAX_MONITOR_COUNT; i++) {
@@ -2543,10 +2633,6 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
             UpdateTrayIcon(0);
 
             EnsureCursorVisible("display configuration changed");
-
-            // Re-enumerate monitors to detect added/removed displays
-            int oldMonitorCount = g_monitorCount;
-            EnumerateMonitors();
 
             // Load config to get per-device settings
             LoadConfig();
@@ -2570,6 +2656,7 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 
             LogMessage("Monitor configuration updated: %d -> %d monitors", oldMonitorCount, g_monitorCount);
             break;
+        }
 
         case WM_TRAYICON:
             if (lParam == WM_RBUTTONUP) {
@@ -2672,7 +2759,14 @@ LRESULT CALLBACK WndProc(HWND hWnd, UINT message, WPARAM wParam, LPARAM lParam) 
 }
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine, int nCmdShow) {
-    SetProcessDPIAware();
+    // Per-monitor DPI awareness, so window and monitor coordinates agree when the
+    // monitors use different scaling. Needs Windows 10 1703+.
+    typedef BOOL (WINAPI *PFN_SetDpiContext)(HANDLE);
+    PFN_SetDpiContext setDpiContext = (PFN_SetDpiContext)GetProcAddress(
+        GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext");
+    if (!setDpiContext || !setDpiContext((HANDLE)-4)) {  // PER_MONITOR_AWARE_V2
+        SetProcessDPIAware();
+    }
 
     HRESULT hrCom = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     // hrCom may be S_OK or S_FALSE (already initialized); either is fine to proceed.
